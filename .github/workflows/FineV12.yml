@@ -1,0 +1,492 @@
+name: FineV12 V7 exit diagnostics and walk-forward optimization
+'on':
+  push:
+    branches: [main]
+    paths: ['.github/workflows/FineV12.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==1.26.4 pandas==2.2.3
+      - name: Simulate INR 50000 with monthly withdrawals
+        shell: bash
+        run: |
+          set -eo pipefail
+          mkdir -p results
+          python -u - <<'PYTHON' | tee results/log.txt
+          """Offline research only. Timestamps are UTC candle opens."""
+          from pathlib import Path
+          from urllib.request import urlopen
+          from zipfile import ZipFile
+          from io import BytesIO
+          from concurrent.futures import ThreadPoolExecutor
+          import time
+          import pandas as pd
+          import numpy as np
+
+          STEP=pd.Timedelta(minutes=5)
+          class Gap(Exception):pass
+          def load(symbol,months):
+              parts=[]
+              for m in months:
+                  file=Path('cache')/f'{symbol}-5m-{m}.zip'
+                  file.parent.mkdir(exist_ok=True)
+                  if not file.exists():
+                      url=f'https://data.binance.vision/data/futures/um/monthly/klines/{symbol}/5m/{file.name}'
+
+                      for attempt in range(3):
+                          try:
+                              with urlopen(url,timeout=60) as response:
+                                  content=response.read()
+                              break
+                          except OSError:
+                              if attempt==2: raise
+                              time.sleep(2**attempt)
+                      with ZipFile(BytesIO(content)) as z:
+                          if z.testzip(): raise ValueError(file)
+                      file.write_bytes(content)
+                  with ZipFile(file) as z, z.open(z.namelist()[0]) as stream:
+                      t=pd.read_csv(stream,header=None,usecols=range(6),low_memory=False)
+                  if str(t.iloc[0,0]).lower() in ('open_time','timestamp'): t=t.iloc[1:]
+                  t.columns=['time','o','h','l','c','v']
+                  t.index=pd.to_datetime(t.pop('time').astype('int64'),unit='ms')
+                  if not t.index.equals(pd.date_range(m.start_time,(m+1).start_time,freq='5min',inclusive='left')):
+                      expect=pd.date_range(m.start_time,(m+1).start_time,freq='5min',inclusive='left')
+                      t=t.sort_index()
+                      t=t[~t.index.duplicated(keep=False)]
+                      for day in expect.difference(t.index).normalize().unique():
+                          url=f'https://data.binance.vision/data/futures/um/daily/klines/{symbol}/5m/{symbol}-5m-{day:%Y-%m-%d}.zip'
+                          try:
+                              with urlopen(url,timeout=30) as response:
+                                  x=pd.read_csv(BytesIO(response.read()),compression='zip',header=None,usecols=range(6))
+                              x.columns=['ts','o','h','l','c','v']
+                              x.index=pd.to_datetime(pd.to_numeric(x.pop('ts'),errors='coerce'),unit='ms')
+                              x=x.loc[x.index.isin(expect.difference(t.index))]
+                              t=pd.concat([t,x]).sort_index()
+                          except Exception as exc:print('DAILY8',symbol,day,str(exc))
+                      if not t.index.equals(expect):
+                          if symbol in ('BTCUSDT','ETHUSDT','BNBUSDT'):raise ValueError(file)
+                          raise Gap(str(m))
+                      print('REPAIRED8',symbol,m)
+                  parts.append(t.astype(float))
+              d=pd.concat(parts)
+              if (not np.isfinite(d.values).all() or (d.v<0).any() or (d.l<=0).any()
+                  or (d.h<d[['o','c','l']].max(axis=1)).any() or (d.l>d[['o','c']].min(axis=1)).any()):
+                  raise ValueError('Invalid OHLCV')
+              return d
+
+          def ema(x,n): return x.ewm(span=n,adjust=False,min_periods=n).mean()
+
+
+          def cross(d,minutes,n,mult):
+              bars=d.resample(f'{minutes}min',label='right').agg({'h':'max','l':'min','c':'last'})
+              h,l,c=bars.h,bars.l,bars.c
+              tr=pd.concat([h-l,(h-c.shift()).abs(),(l-c.shift()).abs()],axis=1).max(axis=1)
+              atr=tr.ewm(alpha=1/n,adjust=False,min_periods=n).mean()*mult
+              upper=((h+l)/2+atr).to_numpy()
+              lower=((h+l)/2-atr).to_numpy()
+              close=c.to_numpy()
+              flip=np.zeros(len(bars),dtype=bool)
+              up=False
+              for i in range(n,len(bars)):
+                  if close[i-1]<=upper[i-1]: upper[i]=min(upper[i],upper[i-1])
+                  if close[i-1]>=lower[i-1]: lower[i]=max(lower[i],lower[i-1])
+                  prev=up
+                  up=close[i]>=lower[i] if up else close[i]>upper[i]
+                  flip[i]=up and not prev
+              # Require the very next completed bar to close above the crossover high.
+              confirmed=pd.Series(flip,index=c.index).shift(1,fill_value=False)&(c>h.shift())
+              return confirmed.reindex(d.index+STEP,fill_value=False).set_axis(d.index)
+
+          def signals(d):
+              # Label indicators by when the entire interval becomes available.
+              times=d.index+STEP
+              def higher(freq):
+                  c=d.c.resample(freq,label='right',closed='left').last()
+                  return c
+              def align(x):return x.reindex(times,method='ffill').set_axis(d.index)
+              day,h,q=map(higher,['1D','1h','15min'])
+              mac=ema(h,12)-ema(h,26)
+              hist=mac-ema(mac,9)
+              typical=(d.h+d.l+d.c)/3
+              cum=lambda x:x.groupby(d.index.normalize()).cumsum()
+              vwap=cum(typical*d.v)/cum(d.v).replace(0,np.nan)
+              tr=pd.concat([d.h-d.l,(d.h-d.c.shift()).abs(),(d.l-d.c.shift()).abs()],axis=1).max(axis=1)
+              atr=tr.ewm(alpha=1/14,adjust=False,min_periods=14).mean()
+              hv=d.v.resample('1h',label='right').sum()
+              ratio=align(hv/hv.shift().rolling(20).mean().replace(0,np.nan))
+              hi=align(d.h.resample('1h',label='right').max().shift().rolling(12).max())
+              lo=align(d.l.resample('1h',label='right').min().shift().rolling(12).min())
+              f=d.copy()
+              f['atr']=atr
+              f['trend']=np.sign(align(ema(q,9)-ema(q,21)))
+              f['side']=0
+              four=higher('4h')
+              f['bear']=(align(ema(four,20)-ema(four,50))<0)&(align(ema(four,20).diff())<0)&(ratio>=2)
+              f['score']=ratio
+              for s in [1,-1]:
+                  regime=align((day-ema(day,20))*s)>0
+                  momentum=(align(hist)*s>0)&(align(ema(h,20)-ema(h,50))*s>0)
+                  level=hi if s==1 else lo
+                  price=((d.c-vwap)*s>0)&((d.c-level)*s>0)&(ratio>=1.5)
+                  setup=(times.minute==0)&regime&momentum&(f.trend==s)&price&(atr/d.c<=.0075)
+                  f.loc[setup,'side']=s
+
+              high=d.h.resample('1h',label='right').max()
+              low=d.l.resample('1h',label='right').min()
+              up,down=high.diff(),-low.diff()
+              smooth=lambda x:x.ewm(alpha=1/14,min_periods=14,adjust=False).mean()
+              plus=smooth(up.where((up>down)&(up>0),0.))
+              minus=smooth(down.where((down>up)&(down>0),0.))
+              # Common smoothed true-range denominator cancels from DX.
+              f['adx']=align(smooth(100*(plus-minus).abs()/(plus+minus).replace(0,np.nan)))
+              f['bull']=align((four>ema(four,20))&(ema(four,20)>ema(four,50)))
+              f['breakout']=f.side.eq(1)
+              f['retest']=False
+              for i in np.flatnonzero(f.breakout.to_numpy()):
+                  level=hi.iat[i]
+                  for j in range(i+1,min(i+25,len(f))):
+                      if f.c.iat[j]<level*.998 or f.trend.iat[j]!=1:break
+                      if (times[j].minute%15==0 and f.l.iloc[j-2:j+1].min()<=level*1.001
+                          and f.c.iat[j]>level and f.c.iat[j]>f.o.iat[j-2]):
+                          f.iat[j,f.columns.get_loc('retest')]=True
+                          break
+
+              gate=(f.trend==1)&(d.c>vwap)&(align(ema(h,20)-ema(h,50))>0)&(align(hist)>0)&(align(day-ema(day,20))>0)
+              f['long']=f.retest|((cross(d,5,10,3)|cross(d,15,20,2))&gate)
+              f['down']=align((four<ema(four,20))&(ema(four,20)<ema(four,50)))
+              # Separate short trigger: failed 15m retest of broken hourly support.
+              f['short']=False
+              for i in np.flatnonzero(f.side.eq(-1).to_numpy()):
+                  level=lo.iat[i]
+                  for j in range(i+3,min(i+25,len(f)),3):
+                      if f.c.iat[j]>level*1.002 or f.trend.iat[j]!=-1:break
+                      if f.h.iloc[j-2:j+1].max()>=level*.999 and f.c.iat[j]<min(level,f.o.iat[j-2]):
+                          f.iat[j,f.columns.get_loc('short')]=True
+                          break
+              gain=smooth(q.diff().clip(lower=0))
+              loss=smooth(-q.diff().clip(upper=0))
+              rsi=align(100*gain/(gain+loss).replace(0,np.nan))
+              f['confirm']=(
+                            ((f.long&rsi.between(50,70)&(align(hist)>0))|
+                             (f.short&rsi.between(30,50)&(align(hist)<0))))
+              f['strength']=align(day.pct_change(30))
+              # Use the last completed hour, scaled by one week's realized volatility.
+              vol=h.pct_change().rolling(168).std()
+              f['mom']=align(h.pct_change(168)/vol.replace(0,np.nan))
+              f['liquid']=align(vol.between(.003,.025))
+              return f
+
+          def trade(f,i,s,pct,k,tp,tp2,trail):
+              # Enter next open. Existing stop takes priority over target on ambiguous bars.
+              e=f.o.iat[i]
+              risk=np.clip(k*f.atr.iat[i-1]/e,.005,.015)
+              stop=e*(1-s*risk)
+              target=e*(1+s*tp)
+              left=1.
+              gross=0.
+              hit=None
+              last=min(i+287,len(f)-1)
+              for j in range(i,last+1):
+                  o,h,l,c=f.o.iat[j],f.h.iat[j],f.l.iat[j],f.c.iat[j]
+                  bad,good=(l,h) if s==1 else (h,l)
+                  if s*(bad-stop)<=0:
+                      out=o if s*(o-stop)<0 else stop
+                      why='initial_stop' if left==1 else 'runner_stop'
+                      break
+                  if left==1 and s*(good-target)>=0:
+                      hit=j
+                      gross=pct*tp
+                      left=1-pct
+                      stop=e
+                      # Assume entry is revisited after TP1 when order is unknown.
+                      if (bad-e)*s<=0:
+                          out=e
+                          why='same_bar_BE'
+                          break
+                  if left<1 and tp2 and s*(good-e*(1+s*tp2))>=0:
+                      out=e*(1+s*tp2)
+                      why='TP2'
+                      break
+                  if left<1 and trail:
+                      # Activate at the next bar. Never loosen the stop.
+                      stop=s*max(s*stop,s*c-3*f.atr.iat[j])
+                  if j==last:
+                      out=c
+                      why='period_end' if j==len(f)-1 else '24h'
+                      break
+                  if f.trend.iat[j]*s<0:
+                      out=f.o.iat[j+1]
+                      j+=1
+                      why='15m_flip'
+                      break
+              return j,dict(hit=hit,entry=e,initial_stop=e*(1-s*risk),tp1=target,partial=left<1,
+                            exit_price=out,reason=why,gross=gross+left*s*(out/e-1))
+
+
+
+          from itertools import product
+          from functools import lru_cache
+          from collections import defaultdict
+          import json
+          symbols=['BTCUSDT','ETHUSDT','BNBUSDT']
+          months=pd.period_range('2022-12','2026-11',freq='M')
+          out=Path('results')
+          out.mkdir(exist_ok=True)
+          assumed=[]
+          def funding(sym,m):
+              url=f'https://data.binance.vision/data/futures/um/monthly/fundingRate/{sym}/{sym}-fundingRate-{m}.zip'
+              for attempt in range(3):
+                  try:
+                      with urlopen(url,timeout=25) as response:
+                          t=pd.read_csv(BytesIO(response.read()),compression='zip')
+                      ts=pd.to_datetime(t.iloc[:,0],unit='ms').dt.round('min')
+                      rates=pd.Series(t.iloc[:,2].to_numpy(float),index=ts)
+                      assert rates.index.is_unique and rates.index.is_monotonic_increasing and np.isfinite(rates).all()
+                      assert max(pd.DatetimeIndex([m.start_time,*rates.index,(m+1).start_time]).to_series().diff().dropna())<=pd.Timedelta(hours=8,minutes=5)
+                      return rates
+                  except Exception:
+                      if attempt<2:time.sleep(1+attempt)
+              assumed.append((sym,str(m)))
+              return pd.Series(.0001,index=pd.date_range(m.start_time,(m+1).start_time,freq='8h',inclusive='left'))
+
+
+          plans={'V7':(.5,3,.02,0,False)}
+          for k in (2,3,4):
+              for pct,tp,trail in ((.5,.01,False),(.5,.015,False),(.5,.02,False),(.5,.03,False),(.25,.02,False),(.75,.02,False),(.5,.02,True)):
+                  name=f'p{int(pct*100)}t{int(tp*1000)}k{k}'+('trail' if trail else '')
+                  plans[name]=(pct,k,tp,0,trail)
+          def candidates(f,sym,btc,rank):
+              rows=[]
+              rates={}
+              base=f.long & btc.bull & (f.adx>=25) & f.confirm
+              bear=f.short & btc.down & (f.adx>=25) & f.confirm
+              leaders=(rank<=2)&(f.mom>0)
+              laggards=(rank>=5)&(f.mom<0)
+              # Signals are timestamped before the fill. No future exit data enters selection.
+              masks={'V7':base & (sym in ('ETHUSDT','BNBUSDT'))}
+              for i in np.flatnonzero(np.logical_or.reduce(list(masks.values()))):
+                  tags=tuple(k for k,mask in masks.items() if mask.iat[i])
+                  side=-1 if ('laggards' in tags or 'breakS' in tags) else 1
+                  t=f.index[i]+STEP
+                  m=t.to_period('M')
+                  if m not in months or t<f.index[0]+pd.DateOffset(months=2) or i+1>=len(f):continue
+                  sub=f.loc[:(m+1).start_time-STEP]
+                  if m not in rates:rates[m]=funding(sym,m)
+                  z=rates[m]
+                  for name,p in plans.items():
+                      j,r=trade(sub,i+1,side,*p)
+                      end=f.index[j]
+                      fee=0.
+                      hit=r.pop('hit')
+                      for stamp,rate in z[(z.index>t)&(z.index<=end)].items():
+                          fee+=side*rate*(.5 if hit is not None and stamp>f.index[hit] else 1.)*f.o.asof(stamp)/r['entry']
+                      risk=abs(1-r['initial_stop']/r['entry'])
+                      # Equity at every 5m close, including actual partial booking and estimated round trip costs.
+                      path=side*(f.c.iloc[i+1:j+1].to_numpy()/r['entry']-1)
+                      if hit is not None:
+                          pos=hit-i-1
+                          path[pos:]=p[0]*p[2]+(1-p[0])*path[pos:]
+                      for stamp,rate in z[(z.index>t)&(z.index<=end)].items():
+                          path[f.index.searchsorted(stamp)-i-1:]-=side*rate*(.5 if hit is not None and stamp>f.index[hit] else 1.)*f.o.asof(stamp)/r['entry']
+                      path[-1]=r['gross']-fee
+                      paths[sym,t,name]=path-.0014
+                      adverse=(sub.l.iloc[i+1:j+1].min()/r['entry']-1) if side==1 else (1-sub.h.iloc[i+1:j+1].max()/r['entry'])
+                      favorable=(sub.h.iloc[i+1:j+1].max()/r['entry']-1) if side==1 else (1-sub.l.iloc[i+1:j+1].min()/r['entry'])
+                      rows.append(dict(mae_pct=round(float(adverse*100),4),mfe_pct=round(float(favorable*100),4),duration_min=(j-i-1)*5,tags=tags,rank=rank.iat[i],strong=bool(btc.strength.iat[i]>0),plan=name,side=side,confirm=bool(f.confirm.iat[i]),t=t,end=end,sym=sym,
+                                       score=f.score.iat[i],fund=fee,risk=risk,**r))
+              return rows
+
+          def gather(years):
+              rows=[]
+              for y in years:
+                  period=pd.period_range(f'{y}-10',f'{y+1}-11',freq='M')
+                  def prepare(sym):
+                      return signals(load(sym,period))
+                  with ThreadPoolExecutor(6) as pool:
+                      frames=dict(zip(symbols,pool.map(prepare,symbols)))
+                      ranks=pd.DataFrame({a:f.mom for a,f in frames.items()}).rank(axis=1,method='first',ascending=False)
+                      def worker(sym):return candidates(frames[sym],sym,frames['BTCUSDT'],ranks[sym])
+                      for part in pool.map(worker,symbols):rows.extend(part)
+                  del frames,ranks
+                  print('CANDIDATES',y,len(rows),flush=True)
+              return sorted(rows,key=lambda r:(r['t'],-r['score'],r['sym']))
+
+          def sim(queue,params,policy='none'):
+              universe,cap,lev,slots,budget=params
+              assert cap==5000 and slots==2 and lev in (5,10)
+              cash=50000.
+              peak=50000.
+              dd=0.
+              history=[]
+              book=[]
+              for m in months:
+                  active=[]
+                  start=cash
+                  def settle(t):
+                      nonlocal cash,peak,dd
+                      for e in sorted(active.copy(),key=lambda r:r['end']):
+                          if e['end']>=t:continue
+                          active.remove(e)
+                          cash+=e['net']
+                          peak=max(peak,cash)
+                          dd=max(dd,peak-cash)
+                  for r in queue[m]:
+                      if universe=='pair' and r['sym'] not in ('ETHUSDT','BNBUSDT'):continue
+                      settle(r['t'])
+                      if len(active)>=slots or any(x['sym']==r['sym'] for x in active):continue
+                      # No downsizing. The optional screen skips high planned-loss entries.
+                      lev=r['lev']
+                      if r['diverse'] and any(x['sleeve']==r['sleeve'] for x in active):continue
+                      size=5000*lev
+                      if budget and size*(r['risk']+.0014)>budget:continue
+                      margin=size/lev
+                      if cash-sum(x['margin'] for x in active)<margin+size*.0014:continue
+                      net=size*(r['gross']-.0014-r['fund'])
+                      e=dict(**r,margin=margin,exposure=size,net=net,funding_inr=size*r['fund'],cost=size*.0014)
+                      active.append(e)
+                      e['concurrent']=len(active)
+                      assert len(active)<=2 and margin==5000
+                      book.append(e)
+                  settle((m+1).start_time)
+                  assert not active
+                  pnl=cash-start
+                  draw=0.
+                  if policy=='fixed': draw=min(5000.,max(0.,cash))
+                  if policy=='surplus': draw=min(5000.,max(0.,cash-50000.))
+                  cash-=draw
+                  peak-=draw
+                  history.append(dict(month=str(m),start=start,net=pnl,withdraw=draw,end=cash))
+              a=np.array([r['net'] for r in history])
+              w=np.array([r['withdraw'] for r in history])
+              v=np.array([e['net'] for e in book])
+              loss=-v[v<0].sum()
+              stats=dict(config=str(params),policy=policy,n=len(v),win=100*(v>0).mean() if len(v) else 0,
+                  pf=v[v>0].sum()/loss if loss else 0,net=sum(a),avg=a.mean(),dd=dd,positive=int(sum(a>0)),
+                  hits=int(sum(a>=5000)),best=max(a),worst=min(a),paid=sum(w),full=int(sum(w>=5000)),balance=cash,
+                  funding=sum(e['funding_inr'] for e in book),fees=sum(e['cost'] for e in book),
+                  last12=sum(a[-12:]),empty=next((r['month'] for r in history if r['end']<=0),'never'))
+              return {k:round(float(v),2) if isinstance(v,(float,np.floating)) else v for k,v in stats.items()},history,book
+
+
+
+
+          paths={}
+          models=['ten','five','adaptive','defensive','trend','single']
+          def measure(b):
+              changes=defaultdict(float)
+              for e in b:
+                  p=paths[e['sym'],e['t'],e['plan']]*e['exposure']
+                  assert abs(p[-1]-e['net'])<.0001
+                  for k,value in enumerate(np.diff(np.r_[0,p])):
+                      changes[e['t']+k*STEP]+=value
+              curve=np.r_[0,np.cumsum([changes[x] for x in sorted(changes)])]
+              assert abs(curve[-1]-sum(x['net'] for x in b))<.001
+              return round(float(max(np.maximum.accumulate(curve)-curve)),2)
+
+          def evaluate(q,mode,policy='none'):
+              a,h,b=sim(q,(mode,5000,10,2,500),policy)
+              a['model']=mode
+              a['mtm']=measure(b)
+              a['stress']=round(a['net']-a['fees'],2)
+              a['annual']=[round(sum(x['net'] for x in h[i:i+12]),2) for i in range(0,len(h),12)]
+              a['ex_top3']=round(a['net']-sum(sorted([max(0.,x['net']) for x in b],reverse=True)[:3]),2)
+              a['grade']=round(a['net']-.5*a['mtm']-.25*a['fees']+.5*min(a['annual']),2)
+              assert abs(a['balance']+a['paid']-50000-a['net'])<.03
+              return a,h,b
+
+
+          def makequeue(rows,name,lev):
+              q=defaultdict(list)
+              for r in rows:
+                  if r['plan']!=name:continue
+                  q[r['t'].to_period('M')].append(dict(**r,lev=lev,diverse=False,sleeve='core'))
+              return q
+          def span(a,b):
+              return pd.period_range(f'{a}-12',f'{b}-11',freq='M')
+          def diagnostic(book,tag):
+              if not book:return
+              tab=pd.DataFrame(book)
+              tab['winning']=tab['net']>0
+              print('DIAG12',tag,'reason',tab.groupby('reason')['net'].agg(['count','sum']).round(2).to_dict('index'))
+              print('DIAG12',tag,'entry_mfe_mae',tab.groupby('winning')[['mae_pct','mfe_pct','duration_min','net']].median().round(3).to_dict('index'))
+              tab.groupby(['sym','reason'])['net'].agg(['count','sum']).round(2).to_csv(out/(tag+'_diagnostics.csv'))
+          def main():
+              global months
+              months=span(2020,2026)
+              rows=gather(range(2020,2026))
+              print('SIGNALS12',len(rows),'PLANS',len(plans),'FUNDING_ASSUMED',len(assumed))
+              pd.DataFrame(assumed,columns=['symbol','month']).to_csv(out/'estimated_rates.csv',index=False)
+              keys=[(p,l) for p in plans for l in (5,10)]
+              queues={key:makequeue(rows,*key) for key in keys}
+              walk=defaultdict(list)
+              selection=[]
+              for y in range(2022,2026):
+                  months=span(y-2,y)
+                  checks=[]
+                  for key,q in queues.items():
+                      a,_,_=evaluate(q,str(key))
+                      checks.append((key,a))
+                  eligible=[(a['grade'],key) for key,a in checks
+                      if a['n']>=20 and a['mtm']<=5000 and a['stress']>0 and a['pf']>1
+                      and min(a['annual'])>-5000]
+                  winner=max(eligible)[1] if eligible else None
+                  months=span(y,y+1)
+                  if winner:
+                      for m in months:walk[m]=queues[winner][m]
+                  fold,_,_=evaluate(walk,'walk')
+                  base,_,_=evaluate(queues[('V7',10)],'V7')
+                  selection.append(dict(test_year=y,winner=str(winner),selection_pass=bool(winner),
+                                       cumulative_oos_net=fold['net'],baseline_year_net=base['net']))
+                  print('FOLD12',y,'trained_on',y-2,y-1,'selected',winner,'cumulative_oos',fold['net'],
+                        'baseline_year',base['net'])
+              pd.DataFrame(selection).to_csv(out/'fold_selection.csv',index=False)
+              months=span(2022,2026)
+              rowsummary=[]
+              for key,q in queues.items():
+                  a,_,_=evaluate(q,str(key))
+                  rowsummary.append(dict(plan=key[0],lev=key[1],**a))
+              pd.DataFrame(rowsummary).sort_values('net',ascending=False).to_csv(out/'all_variants_48_months.csv',index=False)
+              admissible=[v for v in rowsummary if v['mtm']<=5000 and v['n']>=60]
+              best=max(admissible,key=lambda v:v['grade']) if admissible else None
+              print('IN_SAMPLE_BEST12',best['plan'] if best else None,best['lev'] if best else None,
+                    best['net'] if best else None,'NOT out-of-sample')
+              for tag,q in [('V7_5x',queues[('V7',5)]),('V7_10x',queues[('V7',10)]),('WALK_FORWARD',walk)]:
+                  a,h,b=evaluate(q,tag)
+                  print('REPORT12',tag,*[a[k] for k in ['n','win','pf','net','mtm','dd','hits','positive','avg','last12','stress','ex_top3','annual']])
+                  pd.DataFrame(h).to_csv(out/(tag+'_monthly.csv'),index=False)
+                  pd.DataFrame(b).to_csv(out/(tag+'_trades.csv'),index=False)
+                  diagnostic(b,tag)
+                  for policy in ['fixed','surplus']:
+                      w,hh,_=evaluate(q,tag,policy)
+                      print('WITHDRAW12',tag,policy,w['full'],w['paid'],w['balance'],w['empty'])
+                      pd.DataFrame(hh).to_csv(out/(tag+'_'+policy+'.csv'),index=False)
+              if best:
+                  key=(best['plan'],best['lev'])
+                  a,h,b=evaluate(queues[key],'IS_best')
+                  print('HINDSIGHT12',key,a['net'],a['mtm'],a['stress'],a['annual'])
+                  pd.DataFrame(h).to_csv(out/'hindsight_months.csv',index=False)
+                  pd.DataFrame(b).to_csv(out/'hindsight_trades.csv',index=False)
+              months=span(2020,2026)
+              for tag,q in [('baseline',queues[('V7',10)]),('walk',walk)]:
+                  a,h,b=evaluate(q,tag)
+                  print('FULL_SIX12',tag,a['net'],a['mtm'],a['annual'],a['hits'])
+                  pd.DataFrame(h).to_csv(out/(tag+'_six_year_months.csv'),index=False)
+                    if __name__=='__main__':main()
+          PYTHON
+          echo '### FineV12 | V7 exit comparison | 24-month training, 48-month walk-forward test' >> "$GITHUB_STEP_SUMMARY"
+          echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+          cat results/log.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FineV12-RESULT
+          path: results/
+          if-no-files-found: error
