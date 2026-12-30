@@ -334,6 +334,13 @@ jobs:
                       if universe=='defensive' and (not r['strong'] or active):lev=5
                       if universe=='trend' and not r['strong']:continue
                       if universe=='single' and active:continue
+                      # Compare a calendar loss budget and cap simultaneous planned exposure.
+                      # Skip V7-rejected setups even if lower leverage could permit them.
+                      if universe=='reserve':
+                          if 50000*(r['risk']+.0014)>budget:continue
+                          if active or cash<start:lev=5
+                          reserved=sum(x['exposure']*(x['risk']+.0014) for x in active)
+                          if cash-start-reserved-5000*lev*(r['risk']+.0014)<-1500:continue
                       size=5000*lev
                       if budget and size*(r['risk']+.0014)>budget:continue
                       margin=size/lev
@@ -427,6 +434,15 @@ jobs:
                   print('CHECK10',json.dumps(a))
                   pd.DataFrame(h).to_csv(out/(mode+'_check_months.csv'),index=False)
                   pd.DataFrame(b).to_csv(out/(mode+'_check_trades.csv'),index=False)
+              global months
+              months=pd.period_range('2020-12','2026-11',freq='M')
+              q.update(extra)
+              for mode in ['ten',selected,'reserve']:
+                  for policy in ['none','fixed','surplus']:
+                      a,h,b=evaluate(q,mode,policy)
+                      print('FULL10',mode,policy,a['net'],a['avg'],a['mtm'],a['hits'],a['positive'],a['n'],a['annual'],a['paid'],a['balance'],a['full'],a['empty'],a['stress'],a['ex_top3'])
+                      pd.DataFrame(h).to_csv(out/f'six_year_{mode}_{policy}.csv',index=False)
+                      if policy=='none':pd.DataFrame(b).to_csv(out/f'six_year_{mode}_ledger.csv',index=False)
               print('EST10',len(assumed))
               pd.DataFrame(assumed,columns=['symbol','month']).to_csv(out/'estimated_rates.csv',index=False)
           if __name__=='__main__':main()
