@@ -1,0 +1,232 @@
+name: FineV3 direction and ATR tests
+'on':
+  push:
+    branches: [main]
+    paths: ['.github/workflows/FineV3.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==1.26.4 pandas==2.2.3
+      - name: Select on 2025-12 to 2026-11 then check two earlier years
+        shell: bash
+        run: |
+          set -eo pipefail
+          mkdir -p results
+          python -u - <<'PYTHON' | tee results/log.txt
+          """Offline research only. Timestamps are UTC candle opens."""
+          from pathlib import Path
+          from urllib.request import urlopen
+          from zipfile import ZipFile
+          from io import BytesIO
+          from concurrent.futures import ThreadPoolExecutor
+          import time
+          import pandas as pd
+          import numpy as np
+
+          STEP=pd.Timedelta(minutes=5)
+          def load(symbol,months):
+              parts=[]
+              for m in months:
+                  file=Path('cache')/f'{symbol}-5m-{m}.zip'
+                  file.parent.mkdir(exist_ok=True)
+                  if not file.exists():
+                      url=f'https://data.binance.vision/data/futures/um/monthly/klines/{symbol}/5m/{file.name}'
+                      print('Downloading',file.name,flush=True)
+                      for attempt in range(3):
+                          try:
+                              with urlopen(url,timeout=60) as response:
+                                  content=response.read()
+                              break
+                          except OSError:
+                              if attempt==2: raise
+                              time.sleep(2**attempt)
+                      with ZipFile(BytesIO(content)) as z:
+                          if z.testzip(): raise ValueError(file)
+                      file.write_bytes(content)
+                  with ZipFile(file) as z, z.open(z.namelist()[0]) as stream:
+                      t=pd.read_csv(stream,header=None,usecols=range(6),low_memory=False)
+                  if str(t.iloc[0,0]).lower() in ('open_time','timestamp'): t=t.iloc[1:]
+                  t.columns=['time','o','h','l','c','v']
+                  t.index=pd.to_datetime(t.pop('time').astype('int64'),unit='ms')
+                  if not t.index.equals(pd.date_range(m.start_time,(m+1).start_time,freq='5min',inclusive='left')):
+                      raise ValueError(f'Missing or unordered candles in {file}')
+                  parts.append(t.astype(float))
+              d=pd.concat(parts)
+              if (not np.isfinite(d.values).all() or (d.v<0).any() or (d.l<=0).any()
+                  or (d.h<d[['o','c','l']].max(axis=1)).any() or (d.l>d[['o','c']].min(axis=1)).any()):
+                  raise ValueError('Invalid OHLCV')
+              return d
+
+          def ema(x,n): return x.ewm(span=n,adjust=False,min_periods=n).mean()
+
+          def signals(d):
+              # Label indicators by when the entire interval becomes available.
+              times=d.index+STEP
+              def higher(freq):
+                  c=d.c.resample(freq,label='right',closed='left').last()
+                  return c
+              def align(x):return x.reindex(times,method='ffill').set_axis(d.index)
+              day,h,q=map(higher,['1D','1h','15min'])
+              mac=ema(h,12)-ema(h,26)
+              hist=mac-ema(mac,9)
+              typical=(d.h+d.l+d.c)/3
+              cum=lambda x:x.groupby(d.index.normalize()).cumsum()
+              vwap=cum(typical*d.v)/cum(d.v).replace(0,np.nan)
+              tr=pd.concat([d.h-d.l,(d.h-d.c.shift()).abs(),(d.l-d.c.shift()).abs()],axis=1).max(axis=1)
+              atr=tr.ewm(alpha=1/14,adjust=False,min_periods=14).mean()
+              hv=d.v.resample('1h',label='right').sum()
+              ratio=align(hv/hv.shift().rolling(20).mean().replace(0,np.nan))
+              hi=align(d.h.resample('1h',label='right').max().shift().rolling(12).max())
+              lo=align(d.l.resample('1h',label='right').min().shift().rolling(12).min())
+              f=d.copy()
+              f['atr']=atr
+              f['trend']=np.sign(align(ema(q,9)-ema(q,21)))
+              f['side']=0
+              four=higher('4h')
+              f['bear']=(align(ema(four,20)-ema(four,50))<0)&(align(ema(four,20).diff())<0)&(ratio>=2)
+              f['score']=ratio
+              for s in [1,-1]:
+                  regime=align((day-ema(day,20))*s)>0
+                  momentum=(align(hist)*s>0)&(align(ema(h,20)-ema(h,50))*s>0)
+                  level=hi if s==1 else lo
+                  price=((d.c-vwap)*s>0)&((d.c-level)*s>0)&(ratio>=1.5)
+                  setup=(times.minute==0)&regime&momentum&(f.trend==s)&price&(atr/d.c<=.0075)
+                  f.loc[setup,'side']=s
+              return f
+
+          def trade(f,i,s,pct,k):
+              # Enter next open. Existing stop takes priority over target on ambiguous bars.
+              e=f.o.iat[i]
+              risk=np.clip(k*f.atr.iat[i-1]/e,.005,.015)
+              stop=e*(1-s*risk)
+              target=e*(1+s*.01)
+              left=1.
+              gross=0.
+              last=min(i+287,len(f)-1)
+              for j in range(i,last+1):
+                  o,h,l,c=f.o.iat[j],f.h.iat[j],f.l.iat[j],f.c.iat[j]
+                  bad,good=(l,h) if s==1 else (h,l)
+                  if s*(bad-stop)<=0:
+                      out=o if s*(o-stop)<0 else stop
+                      why='initial_stop' if left==1 else 'runner_stop'
+                      break
+                  if left==1 and s*(good-target)>=0:
+                      gross=pct*.01
+                      left=1-pct
+                      stop=e
+                      # Assume entry is revisited after TP1 when order is unknown.
+                      if (bad-e)*s<=0:
+                          out=e
+                          why='same_bar_BE'
+                          break
+                  if j==last:
+                      out=c
+                      why='period_end' if j==len(f)-1 else '24h'
+                      break
+                  if f.trend.iat[j]*s<0:
+                      out=f.o.iat[j+1]
+                      j+=1
+                      why='15m_flip'
+                      break
+              return j,dict(entry=e,initial_stop=e*(1-s*risk),tp1=target,partial=left<1,
+                            exit_price=out,reason=why,gross=gross+left*s*(out/e-1))
+
+
+          groups=['all_long','pair_long','strict_short','mixed','pair_mixed']
+          def simulate(data,start,end):
+              queue=[]
+              for sym,f in data.items():
+                  for i in np.flatnonzero(f.side.to_numpy()):
+                      t=f.index[i]+STEP
+                      if start<=t<end:
+                          queue.append((t,-f.score.iat[i],sym,i+1,int(f.side.iat[i]),bool(f.bear.iat[i])))
+              queue.sort()
+              def run(group,pct,k):
+                  available=start
+                  rows=[]
+                  for t,_,sym,i,s,bear in queue:
+                      if t<available: continue
+                      if group.startswith('pair') and sym not in ('ETHUSDT','BNBUSDT'):continue
+                      if s==-1 and (group.endswith('long') or not bear):continue
+                      if s==1 and group=='strict_short':continue
+                      f=data[sym]
+                      j,r=trade(f,i,s,pct/100,k)
+                      available=f.index[j]+STEP
+                      rows.append(dict(symbol=sym,side=s,entry_utc=t,exit_bar_utc=f.index[j],**r,
+                                       net=10000*r['gross']-14))
+                  return pd.DataFrame(rows,columns=None if rows else ['entry_utc','net'])
+              return run
+
+          def stats(r):
+              v=r.net.to_numpy(float)
+              eq=np.r_[0,v.cumsum()]
+              loss=-v[v<0].sum()
+              return dict(n=len(v),win=round(100*(v>0).mean(),2) if len(v) else 0,
+                          net=round(float(v.sum()),2),dd=round(float(max(np.maximum.accumulate(eq)-eq)),2),
+                          pf=round(float(v[v>0].sum()/loss),3) if loss else None,
+                          double=round(float(v.sum()-14*len(v)),2))
+
+          def period(year):
+              start=pd.Timestamp(year,12,1)
+              end=pd.Timestamp(year+1,12,1)
+              def prepare(sym):
+                  frame=load(sym,pd.period_range(f'{year}-10',f'{year+1}-11',freq='M'))
+                  return signals(frame)
+              names=['BTCUSDT','ETHUSDT','SOLUSDT','BNBUSDT','XRPUSDT']
+              with ThreadPoolExecutor(4) as pool:
+                  frames=dict(zip(names,pool.map(prepare,names)))
+              return simulate(frames,start,end)
+
+          def main():
+              out=Path('results')
+              out.mkdir(exist_ok=True)
+              # The known V2 year is for selection only. Lock before earlier-year checks.
+              run=period(2025)
+              grid=[]
+              for g in groups:
+                  for pct in [50,60,75]:
+                      for k in [1.5,2.,3.]:
+                          a=stats(run(g,pct,k))
+                          grid.append(dict(group=g,pct=pct,atr=k,score=a['net']-a['dd']/2,**a))
+              table=pd.DataFrame(grid).sort_values('score',ascending=False,kind='stable')
+              table.to_csv(out/'grid.csv',index=False)
+              locked=table[table.n>=30].drop_duplicates('group')[['group','pct','atr']].values.tolist()
+              if not locked: raise ValueError('No candidate reached 30 trades')
+              print('LOCKED',locked,flush=True)
+              ledger=[]
+              summary=[]
+              for year in [2025,2024,2023]:
+                  if year!=2025:run=period(year)
+                  for g,pct,k in locked:
+                      r=run(g,pct,k)
+                      a=dict(dec_start=year,group=g,pct=pct,atr=k,**stats(r))
+                      print('CHECK',a,flush=True)
+                      summary.append(a)
+                      ledger.append(r.assign(group=g,dec_start=year))
+              t=pd.concat(ledger,ignore_index=True)
+              t['entry_ist']=pd.to_datetime(t.entry_utc)+pd.Timedelta(minutes=330)
+              assert (t.entry_ist.dt.minute==30).all()
+              t['month']=pd.to_datetime(t.entry_utc).dt.to_period('M')
+              t.to_csv(out/'trades.csv',index=False)
+              t.groupby(['group','month']).net.agg(['size','sum']).to_csv(out/'monthly.csv')
+              pd.DataFrame(summary).to_csv(out/'summary.csv',index=False)
+              print('PRIMARY',locked[0],flush=True)
+          if __name__=='__main__':main()
+          PYTHON
+          echo '### FineV3 | INR 10,000 exposure | 14 bps round trip' >> "$GITHUB_STEP_SUMMARY"
+          echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+          cat results/summary.csv >> "$GITHUB_STEP_SUMMARY"
+          echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FineV3-RESULT
+          path: results/
+          if-no-files-found: error
