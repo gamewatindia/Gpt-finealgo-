@@ -1,0 +1,231 @@
+name: FineV1 ZIP defaults
+'on':
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/FineV1-Original.yml']
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Prepare original backtest and tests
+        run: |
+          cat > strategy.py <<'END_FILE'
+          """Offline research only. Timestamps are UTC candle opens."""
+          from pathlib import Path
+          from urllib.request import urlopen
+          from zipfile import ZipFile
+          from io import BytesIO
+          import argparse
+          import pandas as pd
+          import numpy as np
+
+          STEP=pd.Timedelta(minutes=5)
+          def load(symbol,months):
+              parts=[]
+              for m in months:
+                  file=Path('cache')/f'{symbol}-5m-{m}.zip'
+                  file.parent.mkdir(exist_ok=True)
+                  if not file.exists():
+                      url=f'https://data.binance.vision/data/futures/um/monthly/klines/{symbol}/5m/{file.name}'
+                      print('Downloading',file.name,flush=True)
+                      with urlopen(url,timeout=60) as response:
+                          content=response.read()
+                      with ZipFile(BytesIO(content)) as z:
+                          if z.testzip(): raise ValueError(file)
+                      file.write_bytes(content)
+                  with ZipFile(file) as z, z.open(z.namelist()[0]) as stream:
+                      t=pd.read_csv(stream,header=None,usecols=range(6),low_memory=False)
+                  if str(t.iloc[0,0]).lower() in ('open_time','timestamp'): t=t.iloc[1:]
+                  t.columns=['time','o','h','l','c','v']
+                  t.index=pd.to_datetime(t.pop('time').astype('int64'),unit='ms')
+                  if not t.index.equals(pd.date_range(m.start_time,(m+1).start_time,freq='5min',inclusive='left')):
+                      raise ValueError(f'Missing or unordered candles in {file}')
+                  parts.append(t.astype(float))
+              d=pd.concat(parts)
+              if (not np.isfinite(d.values).all() or (d.v<0).any() or (d.l<=0).any()
+                  or (d.h<d[['o','c','l']].max(axis=1)).any() or (d.l>d[['o','c']].min(axis=1)).any()):
+                  raise ValueError('Invalid OHLCV')
+              return d
+
+          def ema(x,n): return x.ewm(span=n,adjust=False,min_periods=n).mean()
+
+          def signals(d):
+              # Label indicators by when the entire interval becomes available.
+              times=d.index+STEP
+              def higher(freq):
+                  c=d.c.resample(freq,label='right',closed='left').last()
+                  return c
+              def align(x):return x.reindex(times,method='ffill').set_axis(d.index)
+              day,h,q=map(higher,['1D','1h','15min'])
+              mac=ema(h,12)-ema(h,26)
+              hist=mac-ema(mac,9)
+              typical=(d.h+d.l+d.c)/3
+              cum=lambda x:x.groupby(d.index.normalize()).cumsum()
+              vwap=cum(typical*d.v)/cum(d.v).replace(0,np.nan)
+              tr=pd.concat([d.h-d.l,(d.h-d.c.shift()).abs(),(d.l-d.c.shift()).abs()],axis=1).max(axis=1)
+              atr=tr.ewm(alpha=1/14,adjust=False,min_periods=14).mean()
+              ratio=d.v/d.v.shift().rolling(20).mean().replace(0,np.nan)
+              f=d.copy()
+              f['atr']=atr
+              f['trend']=np.sign(align(ema(q,9)-ema(q,21)))
+              f['side']=0
+              f['score']=ratio
+              for s in [1,-1]:
+                  regime=align((day-ema(day,20))*s)>0
+                  momentum=(align(hist)*s>0)&(align(ema(h,20)-ema(h,50))*s>0)
+                  level=d.h.shift().rolling(12).max() if s==1 else d.l.shift().rolling(12).min()
+                  price=((d.c-vwap)*s>0)&((d.c-level)*s>0)&(ratio>=1.5)
+                  setup=regime&momentum&(f.trend==s)&price&(atr/d.c<=.0075)
+                  f.loc[setup,'side']=s
+              return f
+
+          def trade(f,i,s):
+              # Enter next open. Existing stop takes priority over target on ambiguous bars.
+              e=f.o.iat[i]
+              risk=np.clip(2*f.atr.iat[i-1]/e,.005,.015)
+              stop=e*(1-s*risk)
+              target=e*(1+s*.01)
+              left=1.
+              gross=0.
+              last=min(i+287,len(f)-1)
+              for j in range(i,last+1):
+                  o,h,l,c=f.o.iat[j],f.h.iat[j],f.l.iat[j],f.c.iat[j]
+                  bad,good=(l,h) if s==1 else (h,l)
+                  if s*(bad-stop)<=0:
+                      out=o if s*(o-stop)<0 else stop
+                      why='initial_stop' if left==1 else 'runner_stop'
+                      break
+                  if left==1 and s*(good-target)>=0:
+                      gross=.005
+                      left=.5
+                      stop=e
+                      # Assume entry is revisited after TP1 when order is unknown.
+                      if (bad-e)*s<=0:
+                          out=e
+                          why='same_bar_BE'
+                          break
+                  if j==last:
+                      out=c
+                      why='period_end' if j==len(f)-1 else '24h'
+                      break
+                  if f.trend.iat[j]*s<0:
+                      out=f.o.iat[j+1]
+                      j+=1
+                      why='15m_flip'
+                      break
+                  if left<1:
+                      trail=c-s*3*f.atr.iat[j]
+                      stop=max(stop,trail) if s==1 else min(stop,trail)
+              return j,dict(entry=e,initial_stop=e*(1-s*risk),tp1=target,partial=left<1,
+                            exit_price=out,reason=why,gross=gross+left*s*(out/e-1))
+
+          def run(frames,start,end,cost,notional):
+              queue=[]
+              for sym,f in frames.items():
+                  for i in np.flatnonzero(f.side.to_numpy()):
+                      t=f.index[i]+STEP
+                      if start<=t<end:queue.append((t,-f.score.iat[i],sym,i+1,int(f.side.iat[i])))
+              rows=[]
+              available=start
+              for t,_,sym,i,s in sorted(queue):
+                  if t<available:continue
+                  f=frames[sym].loc[:end-STEP]
+                  j,r=trade(f,i,s)
+                  available=f.index[j]+STEP
+                  rows.append(dict(symbol=sym,side=s,entry_utc=t,exit_bar_utc=f.index[j],**r,
+                                   net_inr=notional*(r['gross']-cost)))
+              return pd.DataFrame(rows)
+
+          def main():
+              p=argparse.ArgumentParser()
+              p.add_argument('--symbols',nargs='+',default=['BTCUSDT','ETHUSDT','SOLUSDT','BNBUSDT','XRPUSDT'])
+              p.add_argument('--first',default='2025-12')
+              p.add_argument('--last',default='2026-11')
+              p.add_argument('--cost-bps',type=float,default=14)
+              p.add_argument('--notional',type=float,default=10000)
+              a=p.parse_args()
+              m=pd.period_range(a.first,a.last,freq='M')
+              if len(m)<4 or a.cost_bps<0 or a.notional<=0: p.error('Need 4+ months, positive size and nonnegative cost')
+              data={s:signals(load(s,pd.period_range(m[0]-2,m[-1],freq='M'))) for s in a.symbols}
+              cut=m[int(len(m)*.75)].start_time
+              for name,start,end in [('development',m[0].start_time,cut),('holdout',cut,(m[-1]+1).start_time)]:
+                  r=run(data,start,end,a.cost_bps/10000,a.notional)
+                  print(name,start,end,'trades',len(r))
+                  if r.empty:
+                      Path(name+'.csv').write_text('symbol,net_inr\n')
+                      continue
+                  r.to_csv(name+'.csv',index=False)
+                  v=r.net_inr
+                  equity=np.r_[0,v.cumsum()]
+                  print('Win %% %.2f | Net INR %.2f | Average %.2f | Closed drawdown INR %.2f | PF %.2f | Double cost net %.2f'%
+                        (100*(v>0).mean(),v.sum(),v.mean(),max(np.maximum.accumulate(equity)-equity),
+                         v[v>0].sum()/-v[v<0].sum() if (v<0).any() else np.nan,
+                         v.sum()-len(v)*a.notional*a.cost_bps/10000))
+                  print(r.groupby(r.entry_utc.dt.to_period('M')).net_inr.sum().round(2))
+          if __name__=='__main__':main()
+          END_FILE
+          cat > test_strategy.py <<'END_FILE'
+          from strategy import *
+          def fixture(s=1):
+              d=pd.DataFrame(dict(o=[100.]*4,h=[100.2]*4,l=[99.8]*4,c=[100.]*4,side=[s,0,0,0],trend=[s]*4,score=[2]*4,atr=[.5]*4),index=pd.date_range('2025-01-01',periods=4,freq='5min'))
+              return d
+          for s in (1,-1):
+              f=fixture(s)
+              good,bad=('h','l') if s==1 else ('l','h')
+              f.loc[f.index[1],good]=100+s*2
+              f.loc[f.index[1],bad]=100-s*2
+              assert abs(trade(f,1,s)[1]['gross']+.01)<1e-9
+              f.loc[f.index[1],bad]=100
+              assert trade(f,1,s)[1]['gross']==.005
+              f=fixture(s)
+              f.loc[f.index[2],['o',bad]]=100-3*s
+              assert abs(trade(f,1,s)[1]['gross']+.03)<1e-9
+              f=fixture(s)
+              f.loc[f.index[2],good]=102 if s==1 else 98
+              f.loc[f.index[2],bad]=100+.1*s
+              f.loc[f.index[2],['o','c']]=100+.2*s
+              j,r=trade(f,1,s)
+              assert j==3 and r['partial'] and r['gross']==.005
+              r=run({'B':f,'A':f},f.index[0],f.index[-1]+STEP,.0014,10000)
+              assert len(r)==1 and r.symbol.iat[0]=='A' and abs(r.net_inr.iat[0]-36)<1e-8
+          rng=np.random.default_rng(77)
+          n=288*90
+          c=100*np.exp(rng.normal(0,.002,n).cumsum())
+          o=np.r_[c[0],c[:-1]]
+          d=pd.DataFrame(dict(o=o,h=np.maximum(c,o)*1.001,l=np.minimum(c,o)*.999,c=c,v=rng.uniform(1,100,n)),index=pd.date_range('2025-01-01',periods=n,freq='5min'))
+          f=signals(d)
+          pd.testing.assert_frame_equal(f.iloc[:17117],signals(d.iloc[:17117]))
+          r=run({'TEST':f},d.index[0],d.index[-1]+STEP,.0014,10000)
+          assert len(r)>0 and (r.entry_utc.iloc[1:].values>r.exit_bar_utc.iloc[:-1].values).all()
+          print('Passed. Synthetic trades:',len(r))
+          END_FILE
+          cat > requirements.txt <<'END_FILE'
+          pandas>=2.1,<4
+          numpy>=1.25
+          openpyxl>=3.1
+          END_FILE
+      - name: Install requirements and run checks
+        run: |
+          python -m pip install -r requirements.txt
+          python test_strategy.py
+      - name: Run original strategy with unchanged defaults
+        shell: bash
+        run: |
+          set -eo pipefail
+          python -u strategy.py | tee summary.txt
+          { echo '## FineV1 results'; echo '~~~'; cat summary.txt; echo '~~~'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FineV1-RESULT
+          path: |
+            development.csv
+            holdout.csv
+            summary.txt
+          if-no-files-found: error
