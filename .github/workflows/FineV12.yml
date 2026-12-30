@@ -479,7 +479,7 @@ jobs:
                   a,h,b=evaluate(q,tag)
                   print('FULL_SIX12',tag,a['net'],a['mtm'],a['annual'],a['hits'])
                   pd.DataFrame(h).to_csv(out/(tag+'_six_year_months.csv'),index=False)
-                    if __name__=='__main__':main()
+          if __name__=='__main__':main()
           PYTHON
           echo '### FineV12 | V7 exit comparison | 24-month training, 48-month walk-forward test' >> "$GITHUB_STEP_SUMMARY"
           echo '~~~' >> "$GITHUB_STEP_SUMMARY"
