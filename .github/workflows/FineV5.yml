@@ -200,7 +200,7 @@ jobs:
               for i in np.flatnonzero((f.retest & (f.adx>=25) & bull).to_numpy()):
                   t=f.index[i]+STEP
                   m=t.to_period('M')
-                  if m not in months:continue
+                  if m not in months or t < f.index[0]+pd.DateOffset(months=2) or i+1>=len(f):continue
                   sub=f.loc[:(m+1).start_time-STEP]
                   j,r=trade(sub,i+1,1,.5,3,.02)
                   end=f.index[j]
