@@ -32,6 +32,7 @@ jobs:
           import numpy as np
 
           STEP=pd.Timedelta(minutes=5)
+          class Gap(Exception):pass
           def load(symbol,months):
               parts=[]
               for m in months:
@@ -57,7 +58,23 @@ jobs:
                   t.columns=['time','o','h','l','c','v']
                   t.index=pd.to_datetime(t.pop('time').astype('int64'),unit='ms')
                   if not t.index.equals(pd.date_range(m.start_time,(m+1).start_time,freq='5min',inclusive='left')):
-                      raise ValueError(f'Missing or unordered candles in {file}')
+                      expect=pd.date_range(m.start_time,(m+1).start_time,freq='5min',inclusive='left')
+                      t=t.sort_index()
+                      t=t[~t.index.duplicated(keep=False)]
+                      for day in expect.difference(t.index).normalize().unique():
+                          url=f'https://data.binance.vision/data/futures/um/daily/klines/{symbol}/5m/{symbol}-5m-{day:%Y-%m-%d}.zip'
+                          try:
+                              with urlopen(url,timeout=30) as response:
+                                  x=pd.read_csv(BytesIO(response.read()),compression='zip',header=None,usecols=range(6))
+                              x.columns=['ts','o','h','l','c','v']
+                              x.index=pd.to_datetime(pd.to_numeric(x.pop('ts'),errors='coerce'),unit='ms')
+                              x=x.loc[x.index.isin(expect.difference(t.index))]
+                              t=pd.concat([t,x]).sort_index()
+                          except Exception as exc:print('DAILY8',symbol,day,str(exc))
+                      if not t.index.equals(expect):
+                          if symbol in ('BTCUSDT','ETHUSDT','BNBUSDT'):raise ValueError(file)
+                          raise Gap(str(m))
+                      print('REPAIRED8',symbol,m)
                   parts.append(t.astype(float))
               d=pd.concat(parts)
               if (not np.isfinite(d.values).all() or (d.v<0).any() or (d.l<=0).any()
@@ -275,7 +292,11 @@ jobs:
                       return signals(load(sym,period))
                   btc=prepare('BTCUSDT')
                   def worker(sym):
-                      f=btc if sym=='BTCUSDT' else prepare(sym)
+                      try:
+                          f=btc if sym=='BTCUSDT' else prepare(sym)
+                      except Gap as exc:
+                          print('SKIP8',sym,y,str(exc),'excluded this symbol for this December-November block')
+                          return []
                       return candidates(f,sym,btc)
                   with ThreadPoolExecutor(12) as pool:
                       for part in pool.map(worker,symbols):rows.extend(part)
