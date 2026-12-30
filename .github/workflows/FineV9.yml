@@ -1,0 +1,361 @@
+name: FineV9 FVG and four alternative signals
+'on':
+  push:
+    branches: [main]
+    paths: ['.github/workflows/FineV9.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==1.26.4 pandas==2.2.3
+      - name: Simulate INR 50000 with monthly withdrawals
+        shell: bash
+        run: |
+          set -eo pipefail
+          mkdir -p results
+          python -u - <<'PYTHON' | tee results/log.txt
+          """Offline research only. Timestamps are UTC candle opens."""
+          from pathlib import Path
+          from urllib.request import urlopen
+          from zipfile import ZipFile
+          from io import BytesIO
+          from concurrent.futures import ThreadPoolExecutor
+          import time
+          import pandas as pd
+          import numpy as np
+
+          STEP=pd.Timedelta(minutes=5)
+          class Gap(Exception):pass
+          def load(symbol,months):
+              parts=[]
+              for m in months:
+                  file=Path('cache')/f'{symbol}-5m-{m}.zip'
+                  file.parent.mkdir(exist_ok=True)
+                  if not file.exists():
+                      url=f'https://data.binance.vision/data/futures/um/monthly/klines/{symbol}/5m/{file.name}'
+
+                      for attempt in range(3):
+                          try:
+                              with urlopen(url,timeout=60) as response:
+                                  content=response.read()
+                              break
+                          except OSError:
+                              if attempt==2: raise
+                              time.sleep(2**attempt)
+                      with ZipFile(BytesIO(content)) as z:
+                          if z.testzip(): raise ValueError(file)
+                      file.write_bytes(content)
+                  with ZipFile(file) as z, z.open(z.namelist()[0]) as stream:
+                      t=pd.read_csv(stream,header=None,usecols=range(6),low_memory=False)
+                  if str(t.iloc[0,0]).lower() in ('open_time','timestamp'): t=t.iloc[1:]
+                  t.columns=['time','o','h','l','c','v']
+                  t.index=pd.to_datetime(t.pop('time').astype('int64'),unit='ms')
+                  if not t.index.equals(pd.date_range(m.start_time,(m+1).start_time,freq='5min',inclusive='left')):
+                      expect=pd.date_range(m.start_time,(m+1).start_time,freq='5min',inclusive='left')
+                      t=t.sort_index()
+                      t=t[~t.index.duplicated(keep=False)]
+                      for day in expect.difference(t.index).normalize().unique():
+                          url=f'https://data.binance.vision/data/futures/um/daily/klines/{symbol}/5m/{symbol}-5m-{day:%Y-%m-%d}.zip'
+                          try:
+                              with urlopen(url,timeout=30) as response:
+                                  x=pd.read_csv(BytesIO(response.read()),compression='zip',header=None,usecols=range(6))
+                              x.columns=['ts','o','h','l','c','v']
+                              x.index=pd.to_datetime(pd.to_numeric(x.pop('ts'),errors='coerce'),unit='ms')
+                              x=x.loc[x.index.isin(expect.difference(t.index))]
+                              t=pd.concat([t,x]).sort_index()
+                          except Exception as exc:print('DAILY8',symbol,day,str(exc))
+                      if not t.index.equals(expect):
+                          if symbol in ('BTCUSDT','ETHUSDT','BNBUSDT'):raise ValueError(file)
+                          raise Gap(str(m))
+                      print('REPAIRED8',symbol,m)
+                  parts.append(t.astype(float))
+              d=pd.concat(parts)
+              if (not np.isfinite(d.values).all() or (d.v<0).any() or (d.l<=0).any()
+                  or (d.h<d[['o','c','l']].max(axis=1)).any() or (d.l>d[['o','c']].min(axis=1)).any()):
+                  raise ValueError('Invalid OHLCV')
+              return d
+
+          def ema(x,n): return x.ewm(span=n,adjust=False,min_periods=n).mean()
+
+
+
+          def candles(d,freq):
+              return d.resample(freq,label='right',closed='left').agg({'o':'first','h':'max','l':'min','c':'last','v':'sum'})
+          def atr(d):
+              return pd.concat([d.h-d.l,(d.h-d.c.shift()).abs(),(d.l-d.c.shift()).abs()],axis=1).max(axis=1).ewm(alpha=1/14,adjust=False,min_periods=14).mean()
+
+          def gap_retest(h,q):
+              # One first-touch rejection per zone, over the next 12 completed hours.
+              signal=pd.Series(0,index=q.index)
+              a=atr(h)
+              for side in [1,-1]:
+                  near,far=(h.l,h.h.shift(2)) if side==1 else (h.h,h.l.shift(2))
+                  good=((near-far)*side>=.15*a)&((h.c.shift()-h.o.shift())*side>=.6*a.shift())
+                  for i in np.flatnonzero(good.to_numpy()):
+                      t=h.index[i]
+                      first=q.index.searchsorted(t,side='right')
+                      stop=min(first+48,len(q))
+                      wick=q.l if side==1 else q.h
+                      touch=np.flatnonzero((wick.iloc[first:stop].to_numpy()-near.iat[i])*side<=0)
+                      if not len(touch):continue
+                      j=first+touch[0]
+                      if ((wick.iat[j]-far.iat[i])*side>=0 and (q.c.iat[j]-near.iat[i])*side>0
+                          and (q.c.iat[j]-q.o.iat[j])*side>0):
+                          signal.iat[j]=side
+              return signal
+
+          names=['FVG','Sweep','Squeeze','EMA','VWAP']
+          def signals(d):
+              h,q=candles(d,'1h'),candles(d,'15min')
+              f=d.copy()
+              f['atr']=atr(d)
+              ts=d.index+STEP
+              f['trend']=np.sign(ema(q.c,9)-ema(q.c,21)).reindex(ts,method='ffill').to_numpy()
+              f['score']=(q.v/q.v.shift().rolling(20).mean().replace(0,np.nan)).reindex(ts).to_numpy()
+              a=atr(h)
+              direction=np.sign(ema(h.c,20)-ema(h.c,50))
+              gap=gap_retest(h,q)
+              qdir=direction.reindex(q.index,method='ffill')
+              gap=gap.where(gap==qdir,0)
+              f['FVG']=gap.reindex(ts,fill_value=0).to_numpy()
+              mid=h.c.rolling(20).mean()
+              sd=h.c.rolling(20).std(ddof=0)
+              width=4*sd/mid
+              squeeze=width.shift()<=width.shift().rolling(120).quantile(.2)
+              active=h.v>h.v.shift().rolling(20).mean()*1.4
+              ma=ema(h.c,20)
+              cum=lambda x:x.groupby((x.index-pd.Timedelta(seconds=1)).normalize()).cumsum()
+              vw=cum((h.h+h.l+h.c)*h.v/3)/cum(h.v).replace(0,np.nan)
+              for name in names[1:]:f[name]=0
+              for side in [1,-1]:
+                  wick=h.l if side==1 else h.h
+                  level=wick.shift().rolling(24).min() if side==1 else wick.shift().rolling(24).max()
+                  body=(h.c-h.o)*side>.2*a
+                  rules={
+                     'Sweep':((wick-level)*side<-.1*a)&((h.c-level)*side>0)&body&active,
+                     'Squeeze':squeeze&active&((h.c-mid)*side>2*sd)&(direction==side),
+                     'EMA':(direction==side)&((h.c.shift()-ma.shift())*side>0)&((wick-ma)*side<=0)&((h.c-ma)*side>0)&body&active,
+                     'VWAP':((wick-vw)*side<-1.5*a)&((h.c-vw)*side>-.8*a)&((h.c-vw)*side<0)&body&active}
+                  for name,ok in rules.items():
+                      f.loc[ok.reindex(ts,fill_value=False).to_numpy(),name]=side
+              return f
+
+          def trade(f,i,s,pct,k,tp,tp2,trail):
+              # Enter next open. Existing stop takes priority over target on ambiguous bars.
+              e=f.o.iat[i]
+              risk=np.clip(k*f.atr.iat[i-1]/e,.005,.015)
+              stop=e*(1-s*risk)
+              target=e*(1+s*tp)
+              left=1.
+              gross=0.
+              hit=None
+              last=min(i+287,len(f)-1)
+              for j in range(i,last+1):
+                  o,h,l,c=f.o.iat[j],f.h.iat[j],f.l.iat[j],f.c.iat[j]
+                  bad,good=(l,h) if s==1 else (h,l)
+                  if s*(bad-stop)<=0:
+                      out=o if s*(o-stop)<0 else stop
+                      why='initial_stop' if left==1 else 'runner_stop'
+                      break
+                  if left==1 and s*(good-target)>=0:
+                      hit=j
+                      gross=pct*tp
+                      left=1-pct
+                      stop=e
+                      # Assume entry is revisited after TP1 when order is unknown.
+                      if (bad-e)*s<=0:
+                          out=e
+                          why='same_bar_BE'
+                          break
+                  if left<1 and tp2 and s*(good-e*(1+s*tp2))>=0:
+                      out=e*(1+s*tp2)
+                      why='TP2'
+                      break
+                  if left<1 and trail:
+                      # Activate at the next bar. Never loosen the stop.
+                      stop=s*max(s*stop,s*c-3*f.atr.iat[j])
+                  if j==last:
+                      out=c
+                      why='period_end' if j==len(f)-1 else '24h'
+                      break
+                  if f.trend.iat[j]*s<0 and f.trend.iat[j-1]*s>=0:
+                      out=f.o.iat[j+1]
+                      j+=1
+                      why='15m_flip'
+                      break
+              return j,dict(hit=hit,entry=e,initial_stop=e*(1-s*risk),tp1=target,partial=left<1,
+                            exit_price=out,reason=why,gross=gross+left*s*(out/e-1))
+
+
+
+          from itertools import product
+          from functools import lru_cache
+          from collections import defaultdict
+          import json
+          symbols=['ETHUSDT','BNBUSDT']
+          months=pd.period_range('2022-12','2026-11',freq='M')
+          out=Path('results')
+          out.mkdir(exist_ok=True)
+          assumed=[]
+          def funding(sym,m):
+              url=f'https://data.binance.vision/data/futures/um/monthly/fundingRate/{sym}/{sym}-fundingRate-{m}.zip'
+              for attempt in range(3):
+                  try:
+                      with urlopen(url,timeout=25) as response:
+                          t=pd.read_csv(BytesIO(response.read()),compression='zip')
+                      ts=pd.to_datetime(t.iloc[:,0],unit='ms').dt.round('min')
+                      rates=pd.Series(t.iloc[:,2].to_numpy(float),index=ts)
+                      assert rates.index.is_unique and rates.index.is_monotonic_increasing and np.isfinite(rates).all()
+                      assert max(pd.DatetimeIndex([m.start_time,*rates.index,(m+1).start_time]).to_series().diff().dropna())<=pd.Timedelta(hours=8,minutes=5)
+                      return rates
+                  except Exception:
+                      if attempt<2:time.sleep(1+attempt)
+              assumed.append((sym,str(m)))
+              return pd.Series(.0001,index=pd.date_range(m.start_time,(m+1).start_time,freq='8h',inclusive='left'))
+
+
+
+          def candidates(f,sym):
+              rows=[]
+              rates={}
+              start=f.index[0]+pd.DateOffset(months=2)
+              for i in np.flatnonzero(f[names].ne(0).any(axis=1).to_numpy()):
+                  t=f.index[i]+STEP
+                  m=t.to_period('M')
+                  if m not in months or t<start or i+1>=len(f):continue
+                  sub=f.loc[:(m+1).start_time-STEP]
+                  if m not in rates:rates[m]=funding(sym,m)
+                  z=rates[m]
+                  for side in (1,-1):
+                      tags=[name for name in names if f[name].iat[i]==side]
+                      if not tags:continue
+                      j,r=trade(sub,i+1,side,.5,3,.02,0,False)
+                      hit=r.pop('hit')
+                      end=f.index[j]
+                      fee=0.
+                      for stamp,rate in z[(z.index>t)&(z.index<=end)].items():
+                          fee+=side*rate*(.5 if hit is not None and stamp>f.index[hit] else 1.)*f.o.asof(stamp)/r['entry']
+                      rows.append(dict(tags=','.join(tags),side=side,t=t,end=end,sym=sym,
+                          score=f.score.iat[i],fund=fee,risk=abs(1-r['initial_stop']/r['entry']),**r))
+              return rows
+
+          def gather():
+              def block(args):
+                  sym,y=args
+                  p=pd.period_range(f'{y}-10',f'{y+1}-11',freq='M')
+                  return candidates(signals(load(sym,p)),sym)
+              # Cache monthly archives before annual workers to avoid overlapping writes.
+              with ThreadPoolExecutor(8) as pool:
+                  for _ in pool.map(lambda z:load(z[0],[z[1]]),product(symbols,pd.period_range('2022-10','2026-11',freq='M'))):pass
+              with ThreadPoolExecutor(6) as pool:
+                  rows=[r for part in pool.map(block,product(symbols,range(2022,2026))) for r in part]
+              return sorted(rows,key=lambda r:(r['t'],-r['score'],r['sym']))
+
+          def sim(queue,params,policy='none',periods=None):
+              universe,cap,lev,slots,budget=params
+              assert cap==5000 and slots==2 and lev in (5,10)
+              cash=50000.
+              peak=50000.
+              dd=0.
+              history=[]
+              book=[]
+              for m in (months if periods is None else periods):
+                  active=[]
+                  start=cash
+                  def settle(t):
+                      nonlocal cash,peak,dd
+                      for e in sorted(active.copy(),key=lambda r:r['end']):
+                          if e['end']>=t:continue
+                          active.remove(e)
+                          cash+=e['net']
+                          peak=max(peak,cash)
+                          dd=max(dd,peak-cash)
+                  for r in queue[m]:
+                      if universe=='pair' and r['sym'] not in ('ETHUSDT','BNBUSDT'):continue
+                      settle(r['t'])
+                      if len(active)>=slots or any(x['sym']==r['sym'] for x in active):continue
+                      # No downsizing. The optional screen skips high planned-loss entries.
+                      size=5000*lev
+                      if budget and size*(r['risk']+.0014)>budget:continue
+                      margin=size/lev
+                      if cash-sum(x['margin'] for x in active)<margin+size*.0014:continue
+                      net=size*(r['gross']-.0014-r['fund'])
+                      e=dict(**r,margin=margin,exposure=size,net=net,funding_inr=size*r['fund'],cost=size*.0014)
+                      active.append(e)
+                      e['concurrent']=len(active)
+                      assert len(active)<=2 and margin==5000
+                      book.append(e)
+                  settle((m+1).start_time)
+                  assert not active
+                  pnl=cash-start
+                  draw=0.
+                  if policy=='fixed': draw=min(5000.,max(0.,cash))
+                  if policy=='surplus': draw=min(5000.,max(0.,cash-50000.))
+                  cash-=draw
+                  peak-=draw
+                  history.append(dict(month=str(m),start=start,net=pnl,withdraw=draw,end=cash))
+              a=np.array([r['net'] for r in history])
+              w=np.array([r['withdraw'] for r in history])
+              v=np.array([e['net'] for e in book])
+              loss=-v[v<0].sum()
+              stats=dict(config=str(params),policy=policy,n=len(v),win=100*(v>0).mean() if len(v) else 0,
+                  pf=v[v>0].sum()/loss if loss else 0,net=sum(a),avg=a.mean(),dd=dd,positive=int(sum(a>0)),
+                  hits=int(sum(a>=5000)),best=max(a),worst=min(a),paid=sum(w),full=int(sum(w>=5000)),balance=cash,
+                  funding=sum(e['funding_inr'] for e in book),fees=sum(e['cost'] for e in book),
+                  last12=sum(a[-12:]),empty=next((r['month'] for r in history if r['end']<=0),'never'))
+              return {k:round(float(v),2) if isinstance(v,(float,np.floating)) else v for k,v in stats.items()},history,book
+
+
+
+
+
+          def queue_for(rows,mode):
+              q=defaultdict(list)
+              selected=set(names if mode=='All' else names[1:] if mode=='NoFVG' else ['FVG'] if mode.startswith('FVG') else [mode])
+              for (_,sym),events in groupby(sorted(rows,key=lambda x:(x['t'],x['sym'])),key=lambda x:(x['t'],x['sym'])):
+                  events=[x for x in events if selected.intersection(x['tags'].split(',')) and
+                          (mode!='FVG_L' or x['side']==1) and (mode!='FVG_S' or x['side']==-1)]
+                  if len(events)==1:
+                      r=events[0]
+                      q[r['t'].to_period('M')].append(r)
+              for m in q:q[m].sort(key=lambda x:(x['t'],-x['score'],x['sym']))
+              return q
+          from itertools import groupby
+          def main():
+              rows=gather()
+              print('FUND9',len(assumed))
+              pd.DataFrame(assumed,columns=['symbol','month']).to_csv(out/'estimated_funding.csv',index=False)
+              summary=[]
+              for mode in names+['FVG_L','FVG_S','All','NoFVG']:
+                  q=queue_for(rows,mode)
+                  for lev in [5,10]:
+                      for pol in (['none','fixed','surplus'] if mode in ('FVG','All') else ['none']):
+                          tag=f'{mode}_{lev}_{pol}'
+                          a,h,b=sim(q,('pair',5000,lev,2,500),pol)
+                          a.update(model=mode,lev=lev,shorts=sum(x['side']==-1 for x in b),
+                              double=round(a['net']-a['fees'],2),annual=[round(sum(r['net'] for r in h[i:i+12]),2) for i in range(0,48,12)])
+                          assert abs(a['balance']+a['paid']-50000-a['net'])<.03
+                          summary.append(a)
+                          if pol=='none': print('TEST9',mode,lev,*[a[k] for k in ['n','win','net','dd','hits','pf','positive','double','annual']])
+                          else: print('PAY9',tag,a['paid'],a['balance'],a['full'],a['empty'])
+                          pd.DataFrame(h).to_csv(out/(tag+'_months.csv'),index=False)
+                          pd.DataFrame(b).to_csv(out/(tag+'_trades.csv'),index=False)
+              pd.DataFrame(summary).to_csv(out/'summary.csv',index=False)
+          if __name__=='__main__':main()
+          PYTHON
+          echo '### FineV9 | INR 50,000 capital | 48 months' >> "$GITHUB_STEP_SUMMARY"
+          echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+          cat results/log.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FineV9-RESULT
+          path: results/
+          if-no-files-found: error
