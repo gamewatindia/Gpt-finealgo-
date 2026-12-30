@@ -1,0 +1,207 @@
+name: FineV2 hourly entries and exit comparison
+'on':
+  push:
+    branches: [main]
+    paths: ['.github/workflows/FineV2.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==1.26.4 pandas==2.2.3
+      - name: Backtest four exit rules
+        shell: bash
+        run: |
+          set -eo pipefail
+          mkdir -p results
+          python -u - <<'PYTHON' | tee results/log.txt
+          """Offline research only. Timestamps are UTC candle opens."""
+          from pathlib import Path
+          from urllib.request import urlopen
+          from zipfile import ZipFile
+          from io import BytesIO
+          import argparse
+          import pandas as pd
+          import numpy as np
+
+          STEP=pd.Timedelta(minutes=5)
+          def load(symbol,months):
+              parts=[]
+              for m in months:
+                  file=Path('cache')/f'{symbol}-5m-{m}.zip'
+                  file.parent.mkdir(exist_ok=True)
+                  if not file.exists():
+                      url=f'https://data.binance.vision/data/futures/um/monthly/klines/{symbol}/5m/{file.name}'
+                      print('Downloading',file.name,flush=True)
+                      with urlopen(url,timeout=60) as response:
+                          content=response.read()
+                      with ZipFile(BytesIO(content)) as z:
+                          if z.testzip(): raise ValueError(file)
+                      file.write_bytes(content)
+                  with ZipFile(file) as z, z.open(z.namelist()[0]) as stream:
+                      t=pd.read_csv(stream,header=None,usecols=range(6),low_memory=False)
+                  if str(t.iloc[0,0]).lower() in ('open_time','timestamp'): t=t.iloc[1:]
+                  t.columns=['time','o','h','l','c','v']
+                  t.index=pd.to_datetime(t.pop('time').astype('int64'),unit='ms')
+                  if not t.index.equals(pd.date_range(m.start_time,(m+1).start_time,freq='5min',inclusive='left')):
+                      raise ValueError(f'Missing or unordered candles in {file}')
+                  parts.append(t.astype(float))
+              d=pd.concat(parts)
+              if (not np.isfinite(d.values).all() or (d.v<0).any() or (d.l<=0).any()
+                  or (d.h<d[['o','c','l']].max(axis=1)).any() or (d.l>d[['o','c']].min(axis=1)).any()):
+                  raise ValueError('Invalid OHLCV')
+              return d
+
+          def ema(x,n): return x.ewm(span=n,adjust=False,min_periods=n).mean()
+
+          def signals(d):
+              # Label indicators by when the entire interval becomes available.
+              times=d.index+STEP
+              def higher(freq):
+                  c=d.c.resample(freq,label='right',closed='left').last()
+                  return c
+              def align(x):return x.reindex(times,method='ffill').set_axis(d.index)
+              day,h,q=map(higher,['1D','1h','15min'])
+              mac=ema(h,12)-ema(h,26)
+              hist=mac-ema(mac,9)
+              typical=(d.h+d.l+d.c)/3
+              cum=lambda x:x.groupby(d.index.normalize()).cumsum()
+              vwap=cum(typical*d.v)/cum(d.v).replace(0,np.nan)
+              tr=pd.concat([d.h-d.l,(d.h-d.c.shift()).abs(),(d.l-d.c.shift()).abs()],axis=1).max(axis=1)
+              atr=tr.ewm(alpha=1/14,adjust=False,min_periods=14).mean()
+              hv=d.v.resample('1h',label='right').sum()
+              ratio=align(hv/hv.shift().rolling(20).mean().replace(0,np.nan))
+              hi=align(d.h.resample('1h',label='right').max().shift().rolling(12).max())
+              lo=align(d.l.resample('1h',label='right').min().shift().rolling(12).min())
+              f=d.copy()
+              f['atr']=atr
+              f['trend']=np.sign(align(ema(q,9)-ema(q,21)))
+              f['side']=0
+              f['score']=ratio
+              for s in [1,-1]:
+                  regime=align((day-ema(day,20))*s)>0
+                  momentum=(align(hist)*s>0)&(align(ema(h,20)-ema(h,50))*s>0)
+                  level=hi if s==1 else lo
+                  price=((d.c-vwap)*s>0)&((d.c-level)*s>0)&(ratio>=1.5)
+                  setup=(times.minute==0)&regime&momentum&(f.trend==s)&price&(atr/d.c<=.0075)
+                  f.loc[setup,'side']=s
+              return f
+
+          def trade(f,i,s,mode):
+              # Enter next open. Existing stop takes priority over target on ambiguous bars.
+              e=f.o.iat[i]
+              risk=np.clip(2*f.atr.iat[i-1]/e,.005,.015)
+              stop=e*(1-s*risk)
+              target=e*(1+s*.01)
+              left=1.
+              gross=0.
+              last=min(i+287,len(f)-1)
+              for j in range(i,last+1):
+                  o,h,l,c=f.o.iat[j],f.h.iat[j],f.l.iat[j],f.c.iat[j]
+                  bad,good=(l,h) if s==1 else (h,l)
+                  if s*(bad-stop)<=0:
+                      out=o if s*(o-stop)<0 else stop
+                      why='initial_stop' if left==1 else 'runner_stop'
+                      break
+                  if mode!='no_partial' and left==1 and s*(good-target)>=0:
+                      gross=.005
+                      left=.5
+                      if mode!="partial_only": stop=e
+                      # Assume entry is revisited after TP1 when order is unknown.
+                      if mode!="partial_only" and (bad-e)*s<=0:
+                          out=e
+                          why='same_bar_BE'
+                          break
+                  if j==last:
+                      out=c
+                      why='period_end' if j==len(f)-1 else '24h'
+                      break
+                  if f.trend.iat[j]*s<0:
+                      out=f.o.iat[j+1]
+                      j+=1
+                      why='15m_flip'
+                      break
+                  if left<1 and mode=='trail':
+                      trail=c-s*3*f.atr.iat[j]
+                      stop=max(stop,trail) if s==1 else min(stop,trail)
+              return j,dict(entry=e,initial_stop=e*(1-s*risk),tp1=target,partial=left<1,
+                            exit_price=out,reason=why,gross=gross+left*s*(out/e-1))
+
+          def run(frames,start,end,cost,notional,mode):
+              queue=[]
+              for sym,f in frames.items():
+                  for i in np.flatnonzero(f.side.to_numpy()):
+                      t=f.index[i]+STEP
+                      if start<=t<end:queue.append((t,-f.score.iat[i],sym,i+1,int(f.side.iat[i])))
+              rows=[]
+              available=start
+              for t,_,sym,i,s in sorted(queue):
+                  if t<available:continue
+                  f=frames[sym].loc[:end-STEP]
+                  j,r=trade(f,i,s,mode)
+                  available=f.index[j]+STEP
+                  rows.append(dict(symbol=sym,side=s,entry_utc=t,exit_bar_utc=f.index[j],**r,
+                                   net_inr=notional*(r['gross']-cost)))
+              return pd.DataFrame(rows)
+
+
+          # All variants share the same signal stream. Portfolio occupancy can differ.
+          def evaluate(frames,start,cut,end):
+              out=Path('results')
+              out.mkdir(exist_ok=True)
+              summaries=[]
+              ledger=[]
+              for mode in ['partial_BE','partial_only','no_partial','trail']:
+                  parts=[]
+                  for window,a,b in [('dev',start,cut),('test',cut,end)]:
+                      r=run(frames,a,b,.0014,10000,mode)
+                      if r.empty:r=pd.DataFrame(columns=['entry_utc','gross','net_inr','partial'])
+                      r['window']=window
+                      r['mode']=mode
+                      parts.append(r)
+                  full=pd.concat(parts,ignore_index=True)
+                  ledger.append(full)
+                  for label,r in zip(['dev','test','all'],parts+[full]):
+                      v=r.net_inr.to_numpy(float)
+                      curve=np.r_[0,v.cumsum()]
+                      loss=-v[v<0].sum()
+                      row=dict(mode=mode,window=label,trades=len(r),wins=int(sum(v>0)),
+                          win_pct=round(100*sum(v>0)/len(v),2) if len(v) else None,
+                          tp1_hits=int(r.partial.sum()),gross=round(v.sum()+14*len(v),2),
+                          net=round(v.sum(),2),closed_dd=round(max(np.maximum.accumulate(curve)-curve),2),
+                          pf=round(v[v>0].sum()/loss,3) if loss else None,
+                          double_cost=round(v.sum()-14*len(v),2))
+                      print('METRIC',row)
+                      summaries.append(row)
+              pd.DataFrame(summaries).to_csv(out/'summary.csv',index=False)
+              trades=pd.concat(ledger,ignore_index=True)
+              if len(trades):
+                  trades['month']=pd.to_datetime(trades.entry_utc).dt.to_period('M')
+                  trades['entry_ist']=pd.to_datetime(trades.entry_utc)+pd.Timedelta(minutes=330)
+                  assert (trades.entry_ist.dt.minute==30).all()
+                  for key in ['month','symbol','side','reason']:
+                      table=trades.groupby(['mode',key]).net_inr.agg(['size','sum']).round(2)
+                      table.to_csv(out/(key+'.csv'))
+                      if 'partial_BE' in table.index.levels[0]:print(key,table.loc['partial_BE'].to_string())
+              trades.to_csv(out/'trades.csv',index=False)
+
+          if __name__=='__main__':
+              data={s:signals(load(s,pd.period_range('2025-10','2026-11',freq='M'))) for s in
+                    ['BTCUSDT','ETHUSDT','SOLUSDT','BNBUSDT','XRPUSDT']}
+              evaluate(data,*map(pd.Timestamp,['2025-12-01','2026-09-01','2026-12-01']))
+          PYTHON
+          echo '### FineV2 | INR 10,000 exposure | 14 bps round trip' >> "$GITHUB_STEP_SUMMARY"
+          echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+          cat results/summary.csv >> "$GITHUB_STEP_SUMMARY"
+          echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FineV2-RESULT
+          path: results/
+          if-no-files-found: error
